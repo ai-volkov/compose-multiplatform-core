@@ -1195,6 +1195,32 @@ internal operator fun <T : TransitionEffect> EnterTransition.get(key: Transition
 internal operator fun <T : TransitionEffect> ExitTransition.get(key: TransitionEffectKey<T>): T? =
     config.effectsMap[key] as? T
 
+/**
+ * The fade of an enter/exit transition, applied by a layer other than the enter/exit layer.
+ *
+ * [createEnterExitModifier] owns the fade animation. Given an [EnterExitFade], it keeps its own
+ * layer at alpha 1f and sets [alphaProvider]. The layer that applies the fade reads [alpha] in its
+ * graphics layer block.
+ *
+ * Exception: a veil that doesn't match the parent size draws inside the enter/exit layer. Then the
+ * enter/exit layer keeps the fade, so it also fades the veil, and [alpha] stays 1f.
+ *
+ * [SharedTransitionScope.sharedBounds] uses this to fade on the scaleToBounds layer. That layer
+ * keeps its lookahead size for the whole transition, so the renderer rasterizes it once instead of
+ * every frame.
+ */
+internal class EnterExitFade {
+    /** Set by [createEnterExitModifier]. */
+    var alphaProvider: () -> Float = NoFade
+        internal set
+
+    /** Fade alpha for the current frame. 1f until [alphaProvider] is set. */
+    val alpha: Float
+        get() = alphaProvider()
+}
+
+private val NoFade: () -> Float = { 1f }
+
 @OptIn(ExperimentalAnimationApi::class)
 @Suppress("ModifierFactoryExtensionFunction", "ComposableModifierFactory")
 @Composable
@@ -1203,6 +1229,7 @@ internal fun Transition<EnterExitState>.createEnterExitModifier(
     isEnabled: () -> Boolean = { true },
     provideTransformState: Boolean = false,
     label: String,
+    fade: EnterExitFade? = null,
 ): Modifier {
     val activeEnter = state.enter
     val activeExit = state.exit
@@ -1265,8 +1292,18 @@ internal fun Transition<EnterExitState>.createEnterExitModifier(
             ?: activeMutableState.mutableData?.veilMatchParentSize
             ?: false
 
+    // A veil that doesn't match the parent size draws inside the enter/exit layer, outside
+    // the layer that would apply `fade`. Keep the fade here so it also fades the veil.
+    val shouldDelegateFade = !(shouldAnimateVeil && !shouldVeilMatchParentSize)
     val graphicsLayerBlock =
-        createGraphicsLayerBlock(activeEnter, activeExit, activeMutableState, label)
+        createGraphicsLayerBlock(
+            activeEnter,
+            activeExit,
+            activeMutableState,
+            label,
+            fade,
+            shouldDelegateFade,
+        )
 
     return (if (shouldVeilMatchParentSize) veilModifierElement else Modifier)
         .then(Modifier.graphicsLayer { clip = !disableClip && isEnabled() })
@@ -1479,6 +1516,8 @@ private fun Transition<EnterExitState>.createGraphicsLayerBlock(
     exit: ExitTransition,
     mutableTransformState: SharedMutableTransformState,
     label: String,
+    fade: EnterExitFade?,
+    shouldDelegateFade: Boolean,
 ): GraphicsLayerBlockForEnterExit {
 
     val shouldAnimateAlpha =
@@ -1579,8 +1618,26 @@ private fun Transition<EnterExitState>.createGraphicsLayerBlock(
                 } ?: TransformOrigin.Center
             }
 
+        val fadesElsewhere = fade != null && shouldDelegateFade
+        if (fade != null) {
+            // Reset when not delegating, so a provider from an earlier frame doesn't double-fade.
+            fade.alphaProvider =
+                if (fadesElsewhere) {
+                    { mutableTransformState.combinedAlpha(transitionValue = alpha?.value ?: 1f) }
+                } else {
+                    NoFade
+                }
+        }
+
         val block: GraphicsLayerScope.() -> Unit = {
-            this.alpha = mutableTransformState.combinedAlpha(transitionValue = alpha?.value ?: 1f)
+            // When another layer applies the fade, this layer stays at alpha 1f, so it never
+            // renders offscreen.
+            this.alpha =
+                if (fadesElsewhere) {
+                    1f
+                } else {
+                    mutableTransformState.combinedAlpha(transitionValue = alpha?.value ?: 1f)
+                }
             val combinedScale =
                 mutableTransformState.combinedScale(transitionValue = scale?.value ?: 1f)
             this.scaleX = combinedScale
@@ -1766,23 +1823,21 @@ private class EnterExitTransitionModifierNode(
                 }
 
             return layout(currentSize.width, currentSize.height) {
+                val mutableState = mutableTransformState
+                if (mutableState?.isMutating == true) {
+                    mutableState.evaluateTransformBlock(measuredSize)
+                    // Force the layer to update with the newly evaluated transform immediately
+                    // before `placeWithLayer` places children (such as in-place shared elements).
+                    updateLayerBlock(layerBlock)
+                }
                 val slideOffset = animSlideOffsetState?.value ?: IntOffset.Zero
                 val combinedSlideOffset =
-                    mutableTransformState?.combinedSlide(
-                        transitionValue = slideOffset,
-                        fullSize = measuredSize,
-                    ) ?: slideOffset
+                    mutableState?.combinedSlide(transitionValue = slideOffset) ?: slideOffset
 
                 val offset =
                     (currentAlignment?.align(target, currentSize, LayoutDirection.Ltr)
                         ?: IntOffset.Zero) + combinedSlideOffset
 
-                if (mutableTransformState?.isMutating == true) {
-                    // `combinedSlide` above just evaluated the mutable transform. Force the layer
-                    // to update immediately before `placeWithLayer` places children (such as
-                    // in-place shared elements).
-                    updateLayerBlock(layerBlock)
-                }
                 placeable.placeWithLayer(
                     offset.x + offsetDelta.x,
                     offset.y + offsetDelta.y,
